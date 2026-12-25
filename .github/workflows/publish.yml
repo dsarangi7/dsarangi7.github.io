@@ -1,0 +1,85 @@
+name: Publish public web files
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: '17 0 * * *'
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: pages
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}guard-arcade/
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare five current headlines from public RSS feeds
+        continue-on-error: ${{ github.event_name != 'schedule' }}
+        shell: python
+        run: |
+          import datetime as dt, email.utils, html, json, re
+          from pathlib import Path
+          from urllib.request import Request, urlopen
+          from urllib.parse import urlsplit
+          from xml.etree import ElementTree
+          from concurrent.futures import ThreadPoolExecutor
+          sources = {
+              'TechCrunch': 'https://techcrunch.com/category/artificial-intelligence/feed/',
+              'MIT News': 'https://news.mit.edu/rss/topic/artificial-intelligence2',
+              'Google DeepMind': 'https://deepmind.google/blog/rss.xml',
+              'OpenAI': 'https://openai.com/news/rss.xml',
+              'Google': 'https://blog.google/technology/ai/rss/',
+              'Hugging Face': 'https://huggingface.co/blog/feed.xml',
+              'AI News': 'https://www.artificialintelligence-news.com/feed/',
+          }
+          now = dt.datetime.now(dt.timezone.utc)
+          def articles(name):
+              feed = sources[name]
+              results = []
+              try:
+                  with urlopen(Request(feed, headers={'User-Agent':'GuardArcade RSS'}),timeout=15) as response:
+                      xml = response.read(6_000_000)
+                  if b'<!ENTITY' in xml: return []
+                  for item in ElementTree.fromstring(xml).findall('./channel/item')[:40]:
+                      try:
+                          title = ' '.join(re.sub('<[^>]*>', '', html.unescape(item.findtext('title',''))).split())
+                          link = item.findtext('link','').strip()
+                          date = email.utils.parsedate_to_datetime(item.findtext('pubDate',''))
+                          age = (now - date).total_seconds()/3600
+                          if not 0 <= age <= 336 or not 12 <= len(title) <= 210: continue
+                          if not link.startswith('https://') or urlsplit(link).netloc != urlsplit(feed).netloc: continue
+                          bonus = 12 if re.search(r'safety|risk|privacy|security|governance|policy|agent', title, re.I) else 0
+                          results.append((age-bonus, dict(title=title, url=link, source=name, date=date.isoformat())))
+                      except (ValueError, TypeError, OverflowError):
+                          continue
+              except Exception as err:
+                  print(name, type(err).__name__)
+              return results
+          with ThreadPoolExecutor(7) as pool:
+              rows = sorted((r for batch in pool.map(articles,sources) for r in batch),key=lambda r:r[0])
+          picks = []
+          for cap in (1,2,5):
+              for score, entry in rows:
+                  if len(picks)==5: break
+                  if cap==1 and score>rows[0][0]+72: continue
+                  if sum(x['source']==entry['source'] for x in picks)>=cap: continue
+                  if any(x['url']==entry['url'] or x['title'].casefold()==entry['title'].casefold() for x in picks): continue
+                  picks.append(entry)
+          if len(picks)!=5: raise SystemExit('Keep the last complete edition')
+          Path('web/guard-arcade/news.json').write_text(json.dumps(dict(updated=now.isoformat(),items=picks)))
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: web
+      - uses: actions/deploy-pages@v4
+        id: deploy
